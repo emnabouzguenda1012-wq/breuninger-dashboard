@@ -247,4 +247,5 @@ with tab4:
     def pick(frame, rule_name, share_value):
         k = int(len(frame) * share_value)
         c = rules[rule_name]
-        if c is
+        if c is None:
+            return frame.sample(k, random_state=0)
