@@ -54,6 +54,20 @@ else:
         st.stop()
     df = load_data(uploaded)
 
+# ---------- 2b. Load the team's model outputs (uplift, p_click, p_convert) ----------
+SCORES_FILE = "model_outputs.csv"
+scores = None
+if os.path.exists(SCORES_FILE):
+    scores = pd.read_csv(SCORES_FILE)
+else:
+    scores_up = st.sidebar.file_uploader("Upload model outputs (customer_id + p_click / p_convert / uplift)", type="csv", key="scores")
+    if scores_up is not None:
+        scores = pd.read_csv(scores_up)
+if scores is not None:
+    scores.columns = [c.strip().lower() for c in scores.columns]
+    keep = [c for c in ["customer_id", "split", "p_click", "p_convert", "uplift"] if c in scores.columns]
+    df = df.merge(scores[keep], on="customer_id", how="inner")
+
 # ---------- 3. Sidebar: filters and economics ----------
 st.sidebar.header("Filters")
 data = df.copy()
@@ -75,7 +89,7 @@ st.title("Breuninger: Should we retarget this shopper?")
 st.caption("Simulated teaching data. Use the filters on the left to explore.")
 
 # ---------- 4. Features used by the models ----------
-NOT_FEATURES = ["customer_id", "retargeted", "clicked", "organic_revisit", "converted"]
+NOT_FEATURES = ["customer_id", "retargeted", "clicked", "organic_revisit", "converted", "p_click", "p_convert", "uplift", "split"]
 all_features = [c for c in df.columns if c not in NOT_FEATURES]
 
 
@@ -84,9 +98,7 @@ def make_X(frame, features):
     return pd.get_dummies(frame[features], drop_first=True).astype(float)
 
 
-tab1, tab2, tab3, tab4 = st.tabs(
-    ["1. Data explorer", "2. Prediction models", "3. Cannibalisation", "4. Profit simulator"]
-)
+tab1, tab_res, tab3, tab4 = st.tabs(["1. Data explorer", "2. Model results", "3. Cannibalisation", "4. Profit simulator"])
 
 # ============================================================
 # TAB 1: Data explorer
@@ -116,68 +128,33 @@ with tab1:
                     width='stretch')
 
 # ============================================================
-# TAB 2: Prediction models
+# TAB 2: Model results (from the team's R scripts)
 # ============================================================
-with tab2:
-    st.subheader("Predict who clicks and who buys")
-    target = st.radio("What to predict?", ["Click (retargeted shoppers only)", "Conversion (all shoppers)"],
-                      horizontal=True)
-    model_name = st.radio("Model", ["Logistic regression", "Random forest"], horizontal=True)
-    features = st.multiselect("Features", all_features, default=all_features)
+with tab_res:
+    st.subheader("Click model: who clicks on a retargeting ad?")
+    st.write("Trained only on retargeted shoppers (the control group never saw an ad). "
+             "Results on the test set (4,182 retargeted shoppers), from the team's R script.")
+    auc = pd.DataFrame({"Model": ["Logistic regression", "Random forest", "Decision tree"],
+                        "AUC (test)": [0.764, 0.754, 0.679]})
+    r1, r2 = st.columns(2)
+    r1.dataframe(auc, hide_index=True)
+    r2.write("Winner: **logistic regression** (highest AUC and easy to explain). At a 0.15 threshold it targets "
+             "21.5% of shoppers, catches 55% of all clickers, and 28% of those targeted click (2.6x the 10.8% base rate).")
+    st.caption("Accuracy is misleading here: about 89% of shoppers do not click, so always predicting 'No' is already about 89% accurate.")
 
-    if target.startswith("Click"):
-        # Only retargeted shoppers can click: the control group is always "No"
-        model_data = df[df["retargeted"] == 1]
-        y = model_data["clicked"]
-    else:
-        model_data = df
-        y = model_data["converted"]
-    if len(features) == 0:
-        st.warning("Choose at least one feature.")
-        st.stop()
-    X = make_X(model_data, features)
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.3, random_state=42, stratify=y)
+    st.subheader("Main drivers of clicking (odds ratios)")
+    drivers = pd.DataFrame({
+        "Driver": ["Abandoned cart", "Breuninger card holder", "Email traffic (vs Affiliate)", "Social traffic (vs Affiliate)",
+                   "Viewed sale items", "Mobile (vs Desktop)", "Returning customer", "Luxury brand tier"],
+        "Odds ratio": [2.73, 2.07, 1.66, 1.50, 1.38, 1.36, 0.44, 0.60]})
+    st.plotly_chart(px.bar(drivers.sort_values("Odds ratio"), x="Odds ratio", y="Driver", orientation="h"), width='stretch')
+    st.caption("Above 1 = more likely to click. Below 1 = less likely. Clicking is not buying: these shoppers may come back anyway.")
 
-    @st.cache_resource
-    def fit_model(name, Xtr, ytr):
-        if name == "Logistic regression":
-            m = LogisticRegression(max_iter=2000)
-            mean, std = Xtr.mean(), Xtr.std().replace(0, 1)
-            m.fit((Xtr - mean) / std, ytr)
-            return m, mean, std
-        m = RandomForestClassifier(n_estimators=150, min_samples_leaf=20, random_state=42, n_jobs=-1)
-        m.fit(Xtr, ytr)
-        return m, None, None
-
-    model, mean, std = fit_model(model_name, X_train, y_train)
-    Xt = (X_test - mean) / std if mean is not None else X_test
-    proba = model.predict_proba(Xt)[:, 1]
-
-    thr = st.slider("Decision threshold", 0.01, 0.99, 0.50, 0.01)
-    pred = (proba >= thr).astype(int)
-    naive = 1 - y_test.mean()  # always predict "No"
-
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Accuracy", f"{accuracy_score(y_test, pred):.1%}")
-    m2.metric("Naive accuracy (always No)", f"{naive:.1%}")
-    m3.metric("AUC", f"{roc_auc_score(y_test, proba):.3f}")
-    st.caption("If accuracy is not above the naive model, accuracy is not a useful metric here. Look at AUC.")
-
-    cm = confusion_matrix(y_test, pred)
-    cm_df = pd.DataFrame(cm, index=["Actual No", "Actual Yes"], columns=["Predicted No", "Predicted Yes"])
-    st.write("Confusion matrix (test set)")
-    st.dataframe(cm_df)
-
-    if model_name == "Logistic regression":
-        coefs = pd.Series(model.coef_[0], index=X.columns).sort_values()
-        st.write("Coefficients (standardised variables)")
-        st.plotly_chart(px.bar(coefs.tail(15).to_frame("coef").reset_index(), x="coef", y="index",
-                               orientation="h"), width='stretch')
-    else:
-        imp = pd.Series(model.feature_importances_, index=X.columns).sort_values()
-        st.write("Feature importance")
-        st.plotly_chart(px.bar(imp.tail(15).to_frame("importance").reset_index(), x="importance", y="index",
-                               orientation="h"), width='stretch')
+    for img, title in [("p2_roc.png", "ROC curves"), ("p2_rf_importance.png", "Random forest importance"),
+                       ("p2_tree.png", "Decision tree")]:
+        if os.path.exists(img):
+            with st.expander(title):
+                st.image(img)
 
 # ============================================================
 # TAB 3: Cannibalisation
@@ -217,72 +194,125 @@ with tab3:
                            labels={"uplift": "Conversion uplift (treated minus control)"}), width='stretch')
     st.caption("Positive bar = ads create extra orders. Near zero = ads only cost money.")
 
+    if "uplift" in data.columns and "p_convert" in data.columns:
+        st.subheader("Who would have bought anyway? (model scores)")
+        st.write("High purchase probability but near-zero uplift = the shopper would have bought anyway, "
+                 "so the 1.50 EUR is wasted.")
+        sample = data.sample(min(3000, len(data)), random_state=0)
+        st.plotly_chart(px.scatter(sample, x="p_convert", y="uplift", opacity=0.4,
+                                   labels={"p_convert": "Chance of buying (if retargeted)",
+                                           "uplift": "Extra chance of buying caused by the ad"}), width='stretch')
+        hi = data["p_convert"] >= data["p_convert"].median()
+        low_up = data["uplift"] <= 0.01
+        st.metric("Likely buyers with almost no uplift", f"{(hi & low_up).mean():.1%} of shoppers")
+
 # ============================================================
-# TAB 4: Profit simulator
+# TAB 4: Profit simulator (uses the team's scores)
 # ============================================================
 with tab4:
     st.subheader("Targeting rule simulator")
-    st.write("Choose a rule and a share of shoppers to retarget. Profit is estimated on a test set "
-             "using the random control group (so it is not biased).")
+    if scores is None:
+        st.info("Upload the model outputs file (customer_id + p_click / p_convert / uplift) in the sidebar.")
+        st.stop()
 
-    # Split once: train the scoring models on 60%, evaluate on 40%
-    feats = all_features
-    train, test = train_test_split(df, test_size=0.4, random_state=1, stratify=df["retargeted"])
-    Xtr, Xte = make_X(train, feats), make_X(test, feats)
-    Xte = Xte.reindex(columns=Xtr.columns, fill_value=0)
+    labels = {"uplift": "Highest uplift", "p_click": "Highest click probability",
+              "p_convert": "Highest purchase probability"}
+    rules = {labels[c]: c for c in labels if c in data.columns}
+    rules["Random"] = None
+    have_uplift = "uplift" in data.columns
+    have_pconv = "p_convert" in data.columns
 
-    @st.cache_resource
-    def fit_scores(_Xtr, _train):
-        def rf():
-            return RandomForestClassifier(n_estimators=150, min_samples_leaf=50, random_state=42, n_jobs=-1)
-        t_mask = (_train["retargeted"] == 1).values
-        click_m = rf().fit(_Xtr[t_mask], _train.loc[t_mask, "clicked"])
-        conv_t = rf().fit(_Xtr[t_mask], _train.loc[t_mask, "converted"])
-        conv_c = rf().fit(_Xtr[~t_mask], _train.loc[~t_mask, "converted"])
-        return click_m, conv_t, conv_c
+    # scores were fitted on the train rows, so we judge them on test rows only
+    base = data
+    if "split" in data.columns:
+        if st.checkbox("Evaluate on test shoppers only (recommended)", value=True):
+            base = data[data["split"] == "test"]
+    st.caption(f"{len(base):,} shoppers used for the simulation. Results are scaled to the weekly pool below.")
 
-    click_m, conv_t, conv_c = fit_scores(Xtr, train)
-    test = test.copy()
-    test["p_click"] = click_m.predict_proba(Xte)[:, 1]
-    test["uplift_score"] = conv_t.predict_proba(Xte)[:, 1] - conv_c.predict_proba(Xte)[:, 1]
+    c1, c2 = st.columns(2)
+    rule = c1.radio("Targeting rule", list(rules.keys()))
+    population = c2.number_input("Weekly shoppers in the pool", value=50000, step=5000)
 
-    rule = st.radio("Targeting rule", ["Highest uplift score", "Highest click probability", "Random"], horizontal=True)
-    share = st.slider("Share of shoppers to retarget", 0.05, 1.0, 0.30, 0.05)
-    population = st.number_input("Weekly shoppers in the pool", value=50000, step=5000)
+    col = rules[rule]
+    if col is None:
+        mode = "Top share of shoppers"
+    else:
+        mode = st.radio("Choose shoppers by", ["Top share of shoppers", f"{col} above a value"], horizontal=True)
+    if mode == "Top share of shoppers":
+        share = st.slider("Share of shoppers to retarget", 0.05, 1.0, 0.30, 0.05)
+    else:
+        lo, hi = float(base[col].min()), float(base[col].max())
+        thr = st.slider(f"Retarget shoppers with {col} above", lo, hi, float(base[col].median()))
 
-    def profit_per_shopper(subset):
-        # randomised estimate: treated vs control inside the chosen group
-        t, c = subset[subset["retargeted"] == 1], subset[subset["retargeted"] == 0]
-        if len(t) < 20 or len(c) < 20:
-            return np.nan
-        uplift = t["converted"].mean() - c["converted"].mean()
-        return uplift * margin - cost
+    def pick(frame, rule_name, share_value):
+        k = int(len(frame) * share_value)
+        c = rules[rule_name]
+        if c is None:
+            return frame.sample(k, random_state=0)
+        return frame.sort_values(c, ascending=False).head(k)
 
-    def choose(frame, rule_name, s):
-        k = int(len(frame) * s)
-        if rule_name == "Highest uplift score":
-            return frame.sort_values("uplift_score", ascending=False).head(k)
-        if rule_name == "Highest click probability":
-            return frame.sort_values("p_click", ascending=False).head(k)
-        return frame.sample(k, random_state=0)
+    scale = population / len(base)
 
-    chosen_group = choose(test, rule, share)
-    p_rule = profit_per_shopper(chosen_group)
-    p_all = profit_per_shopper(test)
+    def stats(group):
+        n = len(group)
+        if have_uplift:
+            extra = group["uplift"].sum()
+        else:
+            # no uplift score: estimate it with the random control group
+            t, c = group[group["retargeted"] == 1], group[group["retargeted"] == 0]
+            extra = (t["converted"].mean() - c["converted"].mean()) * n if len(t) >= 20 and len(c) >= 20 else np.nan
+        anyway = group["p_convert"].sum() - extra if have_pconv else np.nan
+        expected = group["p_convert"].sum() if have_pconv else np.nan
+        return {"shoppers": n * scale, "extra orders": extra * scale, "cost (EUR)": n * cost * scale,
+                "profit (EUR)": extra * margin * scale - n * cost * scale, "orders anyway": anyway * scale,
+                "expected orders": expected * scale, "expected value (EUR)": expected * margin * scale}
 
-    s1, s2, s3 = st.columns(3)
-    s1.metric("Profit: your rule (EUR)", f"{p_rule * population * share:,.0f}" if not np.isnan(p_rule) else "n/a")
-    s2.metric("Profit: retarget everyone (EUR)", f"{p_all * population:,.0f}")
-    s3.metric("Profit: retarget nobody (EUR)", "0")
+    if mode == "Top share of shoppers":
+        chosen = pick(base, rule, share)
+    else:
+        chosen = base[base[col] >= thr]
+    mine = stats(chosen)
 
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Shoppers targeted", f"{mine['shoppers']:,.0f}")
+    m2.metric("Extra orders", f"{mine['extra orders']:,.0f}" if not np.isnan(mine["extra orders"]) else "n/a")
+    m3.metric("Cost (EUR)", f"{mine['cost (EUR)']:,.0f}")
+    m4.metric("Profit (EUR)", f"{mine['profit (EUR)']:,.0f}" if not np.isnan(mine["profit (EUR)"]) else "n/a")
+    if have_pconv:
+        e1, e2 = st.columns(2)
+        e1.metric("Expected orders from targeted shoppers (sum of p_convert)", f"{mine['expected orders']:,.0f}")
+        e2.metric("Expected order value (EUR) = orders x margin", f"{mine['expected value (EUR)']:,.0f}")
+    if have_pconv and have_uplift:
+        st.metric("Of these, orders that would have happened anyway (cannibalised)", f"{mine['orders anyway']:,.0f}")
+
+    # comparison with other strategies
+    rows = {"Your rule": mine, "Target everyone": stats(base),
+            "Target nobody": {"shoppers": 0, "extra orders": 0, "cost (EUR)": 0, "profit (EUR)": 0, "orders anyway": 0,
+                       "expected orders": 0, "expected value (EUR)": 0}}
+    if "p_click" in base.columns:
+        rows["Target top clickers (same size)"] = stats(base.sort_values("p_click", ascending=False).head(len(chosen)))
+    comp = pd.DataFrame(rows).T.round(0)
+    st.subheader("Comparison")
+    st.dataframe(comp[["shoppers", "extra orders", "cost (EUR)", "profit (EUR)"]])
+    st.plotly_chart(px.bar(comp.reset_index(), x="index", y="profit (EUR)", labels={"index": ""}), width='stretch')
+
+    # profit curve
     st.subheader("Profit curve: how many shoppers to target?")
-    shares = np.arange(0.1, 1.01, 0.1)
     curve = []
-    for rule_name in ["Highest uplift score", "Highest click probability", "Random"]:
-        for s in shares:
-            p = profit_per_shopper(choose(test, rule_name, s))
-            curve.append({"rule": rule_name, "share": s, "profit": p * population * s if not np.isnan(p) else np.nan})
-    st.plotly_chart(px.line(pd.DataFrame(curve), x="share", y="profit", color="rule", markers=True,
-                            labels={"profit": "Profit (EUR)", "share": "Share of shoppers retargeted"}),
-                    width='stretch')
-    st.caption("The best rule is the curve that goes highest. Where the curve peaks is the share to retarget.")
+    for rule_name in rules:
+        for sh in np.arange(0.1, 1.01, 0.1):
+            curve.append({"rule": rule_name, "share": sh, "profit": stats(pick(base, rule_name, sh))["profit (EUR)"]})
+    curve = pd.DataFrame(curve)
+    st.plotly_chart(px.line(curve, x="share", y="profit", color="rule", markers=True,
+                            labels={"profit": "Profit (EUR)", "share": "Share of shoppers retargeted"}), width='stretch')
+
+    best = curve.loc[curve["profit"].idxmax()]
+    all_profit = stats(base)["profit (EUR)"]
+    if best["profit"] <= 0:
+        st.warning("With these settings no rule makes a profit: the best choice is to not retarget.")
+    elif best["rule"] == "Random":
+        st.success(f"Best option: retarget **{best['share']:.0%}** of shoppers at random, profit about "
+                   f"**{best['profit']:,.0f} EUR** per week. Ranking with the model does not beat random here.")
+    else:
+        st.success(f"Best option: **{best['rule']}**, retarget the top **{best['share']:.0%}** of shoppers, profit about "
+                   f"**{best['profit']:,.0f} EUR** per week (vs {all_profit:,.0f} EUR if we retarget everyone).")
