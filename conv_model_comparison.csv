@@ -1,0 +1,4 @@
+"model","test_auc"
+"Logistic regression (chosen)",0.734
+"Random forest",0.729
+"Decision tree",0.655
