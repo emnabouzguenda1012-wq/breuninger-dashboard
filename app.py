@@ -44,9 +44,9 @@ def load_data(path_or_file):
 
 def read_extra(name):
     # result files exported from the team's R scripts (folder dashboard_data)
-    path = os.path.join("dashboard_data", name)
-    if os.path.exists(path):
-        return pd.read_csv(path)
+    for path in [os.path.join("dashboard_data", name), name]:
+        if os.path.exists(path):
+            return pd.read_csv(path)
     return None
 
 
